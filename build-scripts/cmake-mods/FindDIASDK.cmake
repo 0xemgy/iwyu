@@ -1,0 +1,4 @@
+if(NOT TARGET DIASDK::Diaguids)
+  add_library(DIASDK::Diaguids INTERFACE IMPORTED GLOBAL)
+endif()
+set(DIASDK_FOUND TRUE)

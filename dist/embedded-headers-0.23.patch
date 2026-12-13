@@ -1,0 +1,186 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1180ac9..b63d8ed 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -129,6 +129,7 @@ add_llvm_executable(include-what-you-use
+   iwyu_ast_util.cc
+   iwyu_cache.cc
+   iwyu_driver.cc
++  iwyu_embedded_headers.cc
+   iwyu_getopt.cc
+   iwyu_globals.cc
+   iwyu_include_picker.cc
+@@ -220,6 +221,21 @@ if (WIN32)
+   )
+ endif()
+ 
++# Standalone build: embed Clang's builtin headers into the executable.
++set(IWYU_EMBED_HEADERS_DIR "" CACHE PATH "Clang resource 'include' directory")
++find_package(Python3 REQUIRED COMPONENTS Interpreter)
++execute_process(
++  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/embed_headers.py
++    ${IWYU_EMBED_HEADERS_DIR}
++    ${CMAKE_CURRENT_BINARY_DIR}/embedded_headers.bin
++    ${CMAKE_CURRENT_BINARY_DIR}/embedded_headers.inc
++  COMMAND_ERROR_IS_FATAL ANY
++)
++target_include_directories(include-what-you-use PRIVATE
++  ${CMAKE_CURRENT_BINARY_DIR})
++set_source_files_properties(iwyu_embedded_headers.cc PROPERTIES
++  COMPILE_OPTIONS "/clang:--embed-dir=${CMAKE_CURRENT_BINARY_DIR}")
++
+ # Install programs.
+ include(GNUInstallDirs)
+ install(TARGETS
+diff --git a/embed_headers.py b/embed_headers.py
+new file mode 100644
+index 0000000..613b13e
+--- /dev/null
++++ b/embed_headers.py
+@@ -0,0 +1,16 @@
++"""Pack Clang's builtin headers into one blob plus a C++ index table."""
++import os, sys
++src, blob_path, inc_path = sys.argv[1:4]
++blob, rows = bytearray(), []
++for root, dirs, files in os.walk(src):
++    dirs.sort()
++    for f in sorted(files):
++        p = os.path.join(root, f)
++        data = open(p, 'rb').read()
++        rows.append((os.path.relpath(p, src).replace(os.sep, '/'), len(blob), len(data)))
++        blob += data + b'\0'  # Clang requires null-terminated buffers.
++open(blob_path, 'wb').write(blob)
++with open(inc_path, 'w', newline='\n') as o:
++    for n, off, size in rows:
++        o.write('{"%s", %d, %d},\n' % (n, off, size))
++print(len(rows), 'headers,', len(blob), 'bytes')
+diff --git a/iwyu_driver.cc b/iwyu_driver.cc
+index 38a59ef..39fbe61 100644
+--- a/iwyu_driver.cc
++++ b/iwyu_driver.cc
+@@ -36,6 +36,7 @@
+ #include "clang/FrontendTool/Utils.h"
+ #include "clang/Lex/HeaderSearchOptions.h"
+ #include "clang/Lex/PreprocessorOptions.h"
++#include "iwyu_embedded_headers.h"
+ #include "iwyu_port.h"
+ #include "iwyu_verrs.h"
+ #include "llvm/ADT/ArrayRef.h"
+@@ -309,11 +310,17 @@ bool ExecuteAction(int argc,
+     args.push_back("-Qunused-arguments");
+   }
+ 
++  IntrusiveRefCntPtr<llvm::vfs::FileSystem> fs =
++      llvm::vfs::getRealFileSystem();
+   std::string iwyu_executable_path = GetExecutablePath(argv[0]);
+   if (!HasArg(args, "-resource-dir")) {
+     // If user didn't specify something explicit, compute a resource dir based
+     // on configured CMake variables.
+     std::string resource_dir = ComputeCustomResourceDir(iwyu_executable_path);
++    // Standalone build: serve the builtin headers from inside the executable.
++    if (resource_dir.empty())
++      resource_dir = Driver::GetResourcesPath(iwyu_executable_path);
++    fs = CreateEmbeddedHeadersFileSystem(resource_dir);
+     if (!resource_dir.empty()) {
+       args.push_back("-resource-dir");
+       args.push_back(SaveStringInSet(SavedStrings, resource_dir));
+@@ -329,7 +336,8 @@ bool ExecuteAction(int argc,
+   // The Driver constructor sets the resource dir implicitly based on path,
+   // which may then be overwritten by BuildCompilation based on any
+   // -resource-dir argument from above.
+-  Driver driver(iwyu_executable_path, getDefaultTargetTriple(), *diagnostics);
++  Driver driver(iwyu_executable_path, getDefaultTargetTriple(), *diagnostics,
++                "clang LLVM compiler", fs);
+   driver.setTitle("include what you use");
+ 
+   // Build a compilation, get the job list and filter out irrelevant jobs.
+@@ -386,6 +394,8 @@ bool ExecuteAction(int argc,
+   // It's tempting to reuse the DiagnosticsEngine we created above, but we need
+   // to create a new one to get the options produced by the compiler invocation.
+   compiler->createDiagnostics();
++  compiler->createFileManager(clang::createVFSFromCompilerInvocation(
++      compiler->getInvocation(), compiler->getDiagnostics(), fs));
+ 
+   unique_ptr<FrontendAction> action;
+   switch (command.getSource().getKind()) {
+diff --git a/iwyu_embedded_headers.cc b/iwyu_embedded_headers.cc
+new file mode 100644
+index 0000000..67c2e96
+--- /dev/null
++++ b/iwyu_embedded_headers.cc
+@@ -0,0 +1,49 @@
++//===--- iwyu_embedded_headers.cc - builtin headers inside the binary -----===//
++// Local addition for the standalone build; not part of upstream IWYU.
++
++#include "iwyu_embedded_headers.h"
++
++#include <cstddef>
++
++#include "llvm/ADT/SmallString.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/Path.h"
++
++namespace include_what_you_use {
++namespace {
++
++const char kBlob[] = {
++#embed "embedded_headers.bin"
++};
++
++struct Entry {
++  const char* name;
++  size_t offset;
++  size_t size;
++};
++
++const Entry kEntries[] = {
++#include "embedded_headers.inc"
++};
++
++}  // anonymous namespace
++
++llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> CreateEmbeddedHeadersFileSystem(
++    llvm::StringRef resource_dir) {
++  auto memory_fs = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
++  for (const Entry& entry : kEntries) {
++    llvm::SmallString<256> path(resource_dir);
++    llvm::sys::path::append(path, "include", entry.name);
++    llvm::sys::path::native(path);
++    memory_fs->addFile(path, 0,
++                       llvm::MemoryBuffer::getMemBuffer(
++                           llvm::StringRef(kBlob + entry.offset, entry.size),
++                           path, /*RequiresNullTerminator=*/true));
++  }
++  auto overlay = llvm::makeIntrusiveRefCnt<llvm::vfs::OverlayFileSystem>(
++      llvm::vfs::getRealFileSystem());
++  overlay->pushOverlay(memory_fs);
++  return overlay;
++}
++
++}  // namespace include_what_you_use
+diff --git a/iwyu_embedded_headers.h b/iwyu_embedded_headers.h
+new file mode 100644
+index 0000000..6748f27
+--- /dev/null
++++ b/iwyu_embedded_headers.h
+@@ -0,0 +1,20 @@
++//===--- iwyu_embedded_headers.h - builtin headers inside the binary ------===//
++// Local addition for the standalone build; not part of upstream IWYU.
++
++#ifndef INCLUDE_WHAT_YOU_USE_IWYU_EMBEDDED_HEADERS_H_
++#define INCLUDE_WHAT_YOU_USE_IWYU_EMBEDDED_HEADERS_H_
++
++#include "llvm/ADT/IntrusiveRefCntPtr.h"
++#include "llvm/ADT/StringRef.h"
++#include "llvm/Support/VirtualFileSystem.h"
++
++namespace include_what_you_use {
++
++// Returns the real file system overlaid with Clang's builtin headers, which
++// appear under <resource_dir>/include.
++llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> CreateEmbeddedHeadersFileSystem(
++    llvm::StringRef resource_dir);
++
++}  // namespace include_what_you_use
++
++#endif  // INCLUDE_WHAT_YOU_USE_IWYU_EMBEDDED_HEADERS_H_

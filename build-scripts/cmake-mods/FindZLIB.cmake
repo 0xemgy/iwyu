@@ -1,0 +1,5 @@
+if(NOT TARGET ZLIB::ZLIB)
+  add_library(ZLIB::ZLIB INTERFACE IMPORTED GLOBAL)
+  target_link_libraries(ZLIB::ZLIB INTERFACE "${DEPS_PREFIX}/lib/zlibstatic.lib")
+endif()
+set(ZLIB_FOUND TRUE)

@@ -1,0 +1,5 @@
+if(NOT TARGET zstd::libzstd_static)
+  add_library(zstd::libzstd_static INTERFACE IMPORTED GLOBAL)
+  target_link_libraries(zstd::libzstd_static INTERFACE "${DEPS_PREFIX}/lib/zstd_static.lib")
+endif()
+set(zstd_FOUND TRUE)

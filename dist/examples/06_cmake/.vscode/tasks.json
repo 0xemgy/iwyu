@@ -1,0 +1,30 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "configure",
+      "type": "process",
+      "command": "cmake",
+      "args": ["--preset", "windows"],
+      "linux": { "args": ["--preset", "linux"] },
+      "problemMatcher": []
+    },
+    {
+      "label": "iwyu",
+      "type": "process",
+      "command": "cmake",
+      "args": ["--build", "build/windows", "--target", "iwyu"],
+      "linux": { "args": ["--build", "build/linux", "--target", "iwyu"] },
+      "dependsOn": "configure",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": {
+        "owner": "iwyu",
+        "fileLocation": "absolute",
+        "pattern": {
+          "regexp": "^(.*):(\\d+):(\\d+): (warning|error): (.*)$",
+          "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+        }
+      }
+    }
+  ]
+}
